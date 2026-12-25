@@ -73,8 +73,6 @@ For non-trivial work, prefer:
   `tests/test_tool_hints.py` enforces it.
 - No environment variables — `tests/test_no_env_switches.py` fails the build
   if a module reads one, with three listed exemptions.
-- CI parity: `.pre-commit-config.yaml` mirrors `lint.yml` / `test.yml`
-  (see "CI" below); change both in the same commit.
 
 <!-- mol:bootstrap:managed end -->
 
@@ -100,34 +98,24 @@ Layered; dependencies point inward only:
 <!-- Free-form additions below this line are preserved across re-runs.
      If a section grows past a screen, promote to .claude/notes/<topic>.md. -->
 
-## CI parity
+## CI
 
-`.pre-commit-config.yaml` is the local half of CI: `lint.yml` runs its
-pre-commit stage (hygiene + `ci-lint`), and the `ci-test` hook runs the same
-`uv run pytest -v` as `test.yml`. Change one side with the other, in the same
-commit.
+Install the hooks once per clone, and `molci` once per machine:
 
-### CI
+```bash
+uv tool install "molcrafts-ci @ git+https://github.com/MolCrafts/molcrafts-ci@v1"
+uvx pre-commit install
+```
 
-One workflow per kind of work, two test tiers (`test / context` decides, through MolCrafts/molcrafts-ci/actions/ci-context). The
-*fast* tier runs on a feature-branch push to MolCrafts; the *full* tier on every
-push to a fork (so a branch is proven before its pull request), on
-`dev`/`master`/`main` pushes to MolCrafts, on pull requests, tags and
-dispatches. A pull request inside a fork is skipped (its push already ran the
-full tier); a pull request on MolCrafts runs. Shared setup comes from
-`MolCrafts/molcrafts-ci/actions/<name>@master`.
+A commit checks its own files. A push runs the checks of `.github/ci.toml` that
+it affects. `master` runs every check on Linux, then the tests on macOS and
+Windows; a pull request from a fork gets the push checks on Linux. The scheme is
+described in [molcrafts-ci](https://github.com/MolCrafts/molcrafts-ci/blob/dev/docs/ci.md).
 
-| workflow | fast tier | full tier | MolCrafts only |
-|---|---|---|---|
-| `lint.yml` | `lint / hooks` (pre-commit stage, all files), `lint / workflows` (`actions/check-workflows`) | same | — |
-| `test.yml` | `test / context`, `test / python (ubuntu-latest, 3.12)` | `test / context`, `test / python ({ubuntu,macos,windows}-latest, {3.12,3.13})` | — |
-| `docs.yml` | `docs / build` (`zensical build --strict`) | same | deploy: Cloudflare Pages, outside Actions |
-| `release.yml` | — | — | `v*` tag: `release / guard` + lint + test + `release / build` + `release / pypi`; `workflow_dispatch` = dry run (no upload) |
-
-The `protect-master` ruleset on `master` requires a pull request and blocks
-force pushes and deletion. Its required checks (`test / context` plus the
-full-tier `lint /`, `test /` and `docs /` jobs) are added once they have gone
-green on a pull request into `master`.
+A `v*` tag runs `release.yml`: the tests, the build and the upload to PyPI;
+`workflow_dispatch` is its dry run. Cloudflare Pages deploys the site. The
+`protect-master` ruleset on `master` requires a pull request and blocks force
+pushes and deletion.
 
 ## Discovery ranking & the call graph
 

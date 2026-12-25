@@ -1,0 +1,17 @@
+# The checks of this repository: MolCrafts/molcrafts-ci/docs/ci.md.
+[tools]
+python = "3.12"
+
+[check.test]
+paths = ["src/*", "tests/*", "scripts/*", "regressions/*", "docs/*", "pyproject.toml"]
+os = ["linux", "macos", "windows"]
+python = ["3.12", "3.13"]
+run = "uv run --extra dev pytest -q"
+
+[check.docs]
+stage = "master"
+run = "uv run --extra docs zensical build --strict"
+
+[check.lint]
+stage = "master"
+run = "uvx pre-commit run --all-files --show-diff-on-failure"

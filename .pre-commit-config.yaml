@@ -1,9 +1,8 @@
-# Managed by prek: `prek install`
-# CI parity: lint.yml runs the pre-commit stage of this file; test.yml runs
-# the ci-test command (no tox wrapper).
-# tox remains in [project.optional-dependencies] dev for optional local isolation.
+# On commit: the staged files. On push: the pushed files, then the checks of
+# .github/ci.toml that the push affects. master tests everything.
 
 default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit, pre-push]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -20,20 +19,21 @@ repos:
       - id: check-toml
       - id: check-json
 
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.0
+    hooks:
+      - id: ruff-check
+        files: ^(src|tests)/
+      - id: ruff-format
+        files: ^(src|tests)/
+
   - repo: local
     hooks:
-      - id: ci-lint
-        name: "CI lint (lint.yml)"
-        entry: bash -c 'uv sync --extra dev && uv run ruff check src tests && uv run ruff format --check src tests'
+      - id: molci
+        name: molci push
+        entry: molci push
         language: system
         pass_filenames: false
         always_run: true
-        stages: [pre-commit, pre-push]
-
-      - id: ci-test
-        name: "CI test (test.yml)"
-        entry: bash -c 'uv sync --extra dev && uv run pytest -v'
-        language: system
-        pass_filenames: false
-        always_run: true
+        verbose: true
         stages: [pre-push]

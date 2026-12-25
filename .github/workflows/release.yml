@@ -1,7 +1,7 @@
 name: release
 
 # A v* tag on MolCrafts/molmcp: guard (the tag is pyproject's version) ->
-# lint + the full test tier -> build -> PyPI (trusted publishing). A dispatch
+# test.yml (every check) -> build -> PyPI (trusted publishing). A dispatch
 # is the dry run, fork or upstream: everything but the upload.
 on:
   push:
@@ -45,17 +45,13 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME is not v$version"; exit 1; }
 
-  lint:
-    needs: guard
-    uses: ./.github/workflows/lint.yml
-
   test:
     needs: guard
     uses: ./.github/workflows/test.yml
 
   build:
     name: release / build
-    needs: [lint, test]
+    needs: [test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
