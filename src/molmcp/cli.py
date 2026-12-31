@@ -11,8 +11,18 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, settings
-from .client_config import install_skill, render_init
+from .client_config import render_init
+from .components import GitError
 from .config import AppConfig, ConfigurationError, load_config
+from .harness_install import install_harness_components
+from .harness_sync import relocate_pointer, rollback_source, sync_source
+from .host import (
+    HOSTS,
+    default_write_path,
+    install_extra_skills,
+    install_skill,
+    write_adapter,
+)
 from .planes import (
     CORE_PLANE_ID,
     GONE_PLANE_IDS,
@@ -21,7 +31,7 @@ from .planes import (
     list_plane_infos,
     route_task,
 )
-from .runtime import build_collection
+from .runtime import build_collection, resolved_cache_dir
 from .server import create_plane, create_stack
 
 
@@ -30,7 +40,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="molmcp",
         description=(
             "MolCrafts MCP: `serve` runs the composed core; "
-            "`init <host>` wires the host and installs the usage skill."
+            "`init <host>` wires the host and installs managed skills."
         ),
     )
     parser.add_argument(
@@ -95,14 +105,16 @@ def _build_parser() -> argparse.ArgumentParser:
     init = commands.add_parser(
         "init",
         help=(
-            "Install the usage skill and MCP config for one host. "
-            "molcrafts cannot be disabled."
+            "Install managed skills (molcrafts, molexp-plan) and MCP "
+            "config for one host. molcrafts cannot be disabled."
         ),
     )
     init.add_argument(
         "host",
-        choices=["grok", "claude", "cursor", "codex"],
-        help="Host to wire (user-level skill + MCP JSON).",
+        # The host list has one home: repeating it here would be a second
+        # table to keep in step with `molmcp.host.layout.HOSTS`.
+        choices=tuple(HOSTS),
+        help="Host to wire (user-level skills + MCP JSON).",
     )
     init.add_argument(
         "--enable",
@@ -174,6 +186,92 @@ def _build_parser() -> argparse.ArgumentParser:
     _scope_arguments(config_remove)
     config_remove.add_argument("key")
     config_remove.add_argument("value", nargs="?", default=None)
+    config_harness = config_actions.add_parser(
+        "harness",
+        help="Author the named harness sources this install fetches from.",
+    )
+    harness_actions = config_harness.add_subparsers(
+        dest="harness_action", required=True
+    )
+    harness_set = harness_actions.add_parser(
+        "set",
+        help="Upsert one harness source, addressed by a locator.",
+    )
+    _scope_arguments(harness_set)
+    harness_set.add_argument(
+        "locator",
+        help=(
+            "Origin as you write it: owner/repo, a GitHub URL, or a ~/ "
+            "or absolute checkout. The same origin upserts the same entry."
+        ),
+    )
+    harness_set.add_argument(
+        "--alias",
+        default=None,
+        help="Name this source; omit to default to origin on insert.",
+    )
+    harness_set.add_argument(
+        "--enable",
+        action="append",
+        default=[],
+        metavar="TOKEN",
+        help="Bundle to enable. Repeatable. 'all' means every bundle.",
+    )
+    harness_set.add_argument(
+        "--disable",
+        action="append",
+        default=[],
+        metavar="TOKEN",
+        help="Bundle to disable. Repeatable. 'all' leaves the source with none.",
+    )
+    harness_remove = harness_actions.add_parser(
+        "remove",
+        help="Drop the harness source matching an alias or locator.",
+    )
+    _scope_arguments(harness_remove)
+    harness_remove.add_argument(
+        "name",
+        help="The entry's alias, or any accepted locator spelling of its origin.",
+    )
+
+    # A second top-level verb rather than a `config harness` leaf: `config`
+    # edits the settings file and stops there, while this one reaches the
+    # network (or a checkout), writes into the shared store and moves an
+    # activation pointer. Putting a fetch behind `molmcp config` would make a
+    # settings edit and a fetch look like the same kind of act.
+    harness_cmd = commands.add_parser(
+        "harness",
+        help="Fetch and activate the harness sources this install names.",
+    )
+    harness_verbs = harness_cmd.add_subparsers(dest="harness_verb", required=True)
+    harness_sync = harness_verbs.add_parser(
+        "sync",
+        help="Resolve one named source's ref, publish that commit, activate it.",
+    )
+    _config_argument(harness_sync)
+    harness_sync.add_argument(
+        "name",
+        help=(
+            "The harness source to sync: its alias, or any accepted locator "
+            "spelling of its origin. No default: with several sources "
+            "configured, guessing one would fetch code the operator did "
+            "not ask for."
+        ),
+    )
+    harness_rollback = harness_verbs.add_parser(
+        "rollback",
+        help="Activate the commit this source's last sync displaced.",
+    )
+    _config_argument(harness_rollback)
+    harness_rollback.add_argument(
+        "name",
+        help=(
+            "The harness source to roll back: its alias, or any accepted "
+            "locator spelling of its origin. No default, for the reason "
+            "`sync` has none: with several sources configured, guessing "
+            "one would change what a plane serves without being asked."
+        ),
+    )
 
     cache = commands.add_parser(
         "cache",
@@ -346,8 +444,48 @@ def _route(args: argparse.Namespace) -> int:
 
 
 def _init(args: argparse.Namespace) -> int:
-    from .client_config import default_write_path
+    """Wire one host: MCP JSON, usage skill, bundles, adapter, catalog components.
 
+    MCP (Model Context Protocol) is the wire protocol an AI client uses to
+    call tools, so the JSON written here is that client's list of servers to
+    launch. Every other destination belongs to :mod:`molmcp.host`, whose write
+    primitives are composed here in order rather than hidden behind a facade,
+    so each destination has exactly one visible writer.
+
+    ``--source`` is interpreted once, by ``resolve_bundle_source``, and it is
+    that resolved value — never the raw flag — that the three bundle
+    primitives receive. A checkout that is not a directory therefore fails
+    here instead of degrading silently to the packaged backend.
+
+    ``install_harness_components`` is the other origin — the commit a
+    ``molmcp harness sync`` activated, read down to the files its catalog
+    declares — and it comes **last** for a reason that is not cosmetic. The
+    placement seam keeps a catalog off the managed usage skill by *skipping*
+    any destination inside that directory, and skipping protects a file only
+    once it is there: run before ``install_skill``, the refusal would still
+    fire and the constitution would then be written over whatever the catalog
+    had put in its place.
+
+    Args:
+        args: Parsed ``init`` arguments: the host, the plane toggles
+            (``--enable`` / ``--disable``, a *plane* being one product's MCP
+            server), ``-o/--output``, and ``--source``.
+
+    Returns:
+        ``0`` once the MCP JSON, the usage skill, and the adapter are written,
+        along with whichever daily and dev files the resolved checkout
+        supplied — none of them when there is no checkout — and whichever
+        components the activated harness commits declared, none of them when
+        no configured source is synced.
+
+    Raises:
+        FileNotFoundError: If ``--source`` is not a directory, or if a harness
+            catalog declares a file its own published tree does not hold.
+        ValueError: If the host or a plane toggle is unknown, or if an
+            activated commit's catalog cannot be served.
+        ConfigurationError: If a harness source's pointer names a commit with
+            no published tree.
+    """
     toggle, text = render_init(
         args.host,
         enable=args.enable,
@@ -361,10 +499,18 @@ def _init(args: argparse.Namespace) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     skill_path = install_skill(args.host)
+    extra_paths = install_extra_skills(args.host)
+    adapter_path = write_adapter(args.host)
+    placed = install_harness_components(args.host)
+    extra_lines = "".join(f"wrote {p}\n" for p in extra_paths)
     print(
         f"wrote {path}  enabled={list(toggle.enabled)}  "
         f"disabled={list(toggle.disabled)}\n"
-        f"wrote {skill_path}",
+        f"wrote {skill_path}\n"
+        f"{extra_lines}"
+        f"wrote {adapter_path}\n"
+        f"placed {len(placed.installed)} harness catalog component file(s), "
+        f"{len(placed.skipped)} refused",
         file=sys.stderr,
     )
     return 0
@@ -439,6 +585,22 @@ def _config(args: argparse.Namespace) -> int:
     a plane server inherits its working directory from whichever MCP client
     launched it, so a project-scoped default would make configuration
     depend on an accident.
+
+    The branch chain is exhaustive by construction: an action with no
+    branch raises rather than falling through to ``remove_value``, which
+    would delete a setting nobody asked to delete.
+
+    Args:
+        args: The parsed ``config`` namespace, carrying ``config_action``
+            and whichever arguments that action's subparser declares.
+
+    Returns:
+        ``0`` once the read is printed or the write is on disk.
+
+    Raises:
+        ConfigurationError: If ``config_action`` names an action this
+            handler does not dispatch.
+        settings.SettingsError: If the settings layer refuses the write.
     """
     if args.config_action == "list":
         _emit(settings.load_settings(Path.cwd()).to_dict())
@@ -456,11 +618,139 @@ def _config(args: argparse.Namespace) -> int:
         settings.set_value(target, args.key, args.value)
     elif args.config_action == "add":
         settings.add_value(target, args.key, args.value)
-    else:
+    elif args.config_action == "harness":
+        _config_harness(args, target)
+    elif args.config_action == "remove":
         settings.remove_value(target, args.key, args.value)
+    else:
+        raise ConfigurationError(
+            f"unrecognized `molmcp config` action: {args.config_action!r}"
+        )
     print(f"wrote {target}", file=sys.stderr)
     _emit(settings.read_settings_file(target))
     return 0
+
+
+def _config_harness(args: argparse.Namespace, target: Path) -> None:
+    """Author one entry of the ``harness`` list, addressed by a locator.
+
+    The string verbs cannot reach this key — ``set`` refuses the bare
+    member of an object list and no dotted path into an entry exists — so
+    these two leaves are its only authoring route. They hold their own
+    branches here rather than inside :func:`_config` so that neither chain
+    has to nest.
+
+    A locator already in *target* whose ``--alias`` differs from the
+    stored name is renamed through
+    :func:`~molmcp.harness_sync.relocate_pointer`, so the activation
+    pointer follows. Every other write is
+    :func:`settings.set_harness_source`. This handler does not import
+    the locator parser or the pointer namer.
+
+    Args:
+        args: The parsed namespace, carrying ``harness_action`` and —
+            on the ``set`` leaf — ``locator``, ``alias``, ``enable`` and
+            ``disable``.
+        target: The settings file the scope flags selected.
+
+    Raises:
+        ConfigurationError: If ``harness_action`` names a leaf this
+            handler does not implement.
+        settings.SettingsError: If the settings layer refuses the write.
+    """
+    # Read as a bare attribute, never getattr(args, "harness_action", None):
+    # tests/test_cli_config.py::test_every_registered_config_action_is_dispatched
+    # calls _config(Namespace(config_action="harness")) with nothing else set and
+    # treats only ConfigurationError as "this action is unwired". A getattr default
+    # would fall through to the terminal raise below and report harness as unwired,
+    # turning a green drift guard red. The bare access raises AttributeError, which
+    # that test swallows by design.
+    if args.harness_action == "set":
+        locator = args.locator
+        alias = args.alias
+        enable = tuple(args.enable)
+        disable = tuple(args.disable)
+        matched = settings.match_harness_source(_harness_file_sources(target), locator)
+        if matched is not None and alias is not None and alias != matched.name:
+            relocate_pointer(
+                load_config(None),
+                target,
+                locator=locator,
+                name=alias,
+                enable=enable,
+                disable=disable,
+            )
+            return
+        settings.set_harness_source(
+            target,
+            locator,
+            alias=alias,
+            enable=enable,
+            disable=disable,
+        )
+        return
+    if args.harness_action == "remove":
+        settings.remove_harness_source(target, args.name)
+        return
+    raise ConfigurationError(
+        f"unrecognized `molmcp config harness` action: {args.harness_action!r}"
+    )
+
+
+def _harness_file_sources(path: Path) -> tuple[settings.HarnessSource, ...]:
+    """The ``harness`` entries stored in one settings file, or none."""
+    raw = settings.read_settings_file(path)
+    entries = raw.get("harness", [])
+    if not isinstance(entries, list):
+        return ()
+    return tuple(
+        settings.HarnessSource(**entry) for entry in entries if isinstance(entry, dict)
+    )
+
+
+def _harness(args: argparse.Namespace) -> int:
+    """Dispatch one ``molmcp harness`` verb and report what it did.
+
+    The work belongs to :mod:`molmcp.harness_sync` — :func:`~molmcp.
+    harness_sync.sync_source` forward along the pointer and
+    :func:`~molmcp.harness_sync.rollback_source` back along it; this handler
+    resolves the configuration, hands over the name, and turns the report into
+    lines. Every failure leaves here as an exception for ``main``'s single
+    funnel to render, so an operator of a half-configured install gets one
+    sentence rather than a traceback.
+
+    ``rollback`` prints no tree because it publishes none: it moves a pointer
+    onto a commit already in the store, so the pointer file and the commit are
+    the whole of what changed.
+
+    Args:
+        args: The parsed ``harness`` namespace, carrying ``harness_verb`` and
+            — on both leaves — ``name`` plus the standard ``--config`` /
+            ``--env`` pair.
+
+    Returns:
+        ``0`` once the pointer names the commit that was asked for.
+
+    Raises:
+        ConfigurationError: If ``harness_verb`` names a verb this handler does
+            not dispatch, or if the sync or rollback itself refuses the
+            request.
+    """
+    if args.harness_verb == "sync":
+        report = sync_source(_load(args), args.name)
+        state = "activated" if report.promoted else "already activated"
+        print(f"{report.source}: {report.sha} {state}")
+        print(f"  tree    {report.tree}")
+        print(f"  pointer {report.pointer}")
+        return 0
+    if args.harness_verb == "rollback":
+        rolled = rollback_source(_load(args), args.name)
+        print(f"{rolled.source}: rolled back to {rolled.sha}")
+        print(f"  pointer {rolled.pointer}")
+        return 0
+    raise ConfigurationError(
+        f"unrecognized `molmcp harness` verb: {args.harness_verb!r}"
+    )
 
 
 def _cache_hint(
@@ -494,9 +784,7 @@ def _cache(args: argparse.Namespace) -> int:
 
     vacuum_report: dict[str, Any] | None = None
     config = _load(args)
-    discovery = DiscoveryConfig(
-        cache_dir=config.cache_dir or DiscoveryConfig().cache_dir
-    )
+    discovery = DiscoveryConfig(cache_dir=resolved_cache_dir(config))
     gc_report: dict[str, Any] | None = None
     if args.gc:
         gc_report = SnapshotCache(discovery).collect_out_of_scope(
@@ -583,6 +871,7 @@ def main(argv: list[str] | None = None) -> int:
         "explore": _explore,
         "index": _index,
         "config": _config,
+        "harness": _harness,
         "cache": _cache,
     }
     try:
@@ -596,6 +885,15 @@ def main(argv: list[str] | None = None) -> int:
         # the CLI owes the user a sentence, not a traceback.
         sqlite3.Error,
         OSError,
+        # So is a ref that does not resolve or a repository that will not
+        # answer. GitError is registered here rather than converted at the
+        # verb that raised it, for two reasons: it is a RuntimeError, so it
+        # is caught by nothing above and would otherwise escape as a
+        # traceback; and its message already names the ref, the coordinate
+        # or the checkout root that git could not answer for, which a
+        # rewrite into ConfigurationError would replace with a guess about
+        # which of them was wrong.
+        GitError,
     ) as exc:
         print(f"molmcp: {exc}", file=sys.stderr)
         return 2

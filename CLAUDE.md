@@ -16,7 +16,7 @@ mol_project:
   science:
     required: false
   ci:
-    config: .github/workflows/ci.yml
+    config: .github/workflows/test.yml
     local: "uv run ruff check src tests && uv run ruff format --check src tests && uv run pytest -v"
   notes_path: .claude/notes/notes.md
   specs_path: .claude/specs/
@@ -33,8 +33,9 @@ mol_project:
 molmcp is FastMCP-composed MCP for MolCrafts: **`molmcp serve`** starts the
 molcrafts core (knowledge plus `list_planes` / `route`) and mounts enabled
 providers with official namespaces (`molvis_open`). `molmcp init <host>`
-installs the usage skill and one MCP entry. Science APIs are discovered
-via the core and never mirrored as MCP tools. Pure Python (>= 3.12),
+installs managed skills (`molcrafts`, `molexp-plan`) and one MCP entry.
+Science APIs are discovered via the core and never mirrored as MCP tools.
+Pure Python (>= 3.12),
 `src/` layout, managed with uv.
 
 **Protocol:** MCP **2026-07-28** via FastMCP **4.0.0b5** + MCP Python SDK
@@ -88,8 +89,6 @@ says so, and `./molcrafts.json` is not auto-loaded (`--config` still works).
 - Agent-facing `hint` and error strings name tools **bare**, as registered.
   `tests/test_tool_hints.py` enforces it: a hint pointing at a name no
   client resolves turns the error message into the next error.
-- CI parity: `.pre-commit-config.yaml` mirrors `.github/workflows/ci.yml`
-  step-for-step; change both in the same commit.
 
 <!-- mol:bootstrap:managed end -->
 
@@ -110,6 +109,26 @@ Layered; dependencies point inward only:
 
 <!-- Free-form additions below this line are preserved across re-runs.
      If a section grows past a screen, promote to .claude/notes/<topic>.md. -->
+
+## CI
+
+Install the hooks once per clone, and `molci` once per machine:
+
+```bash
+uv tool install "molcrafts-ci @ git+https://github.com/MolCrafts/molcrafts-ci@v1"
+uvx pre-commit install
+```
+
+A commit checks its own files. A push runs every check of `.github/ci.toml` that
+it can break, to the end. GitHub repeats all of them on Linux, for a pull
+request into `master` or from a fork, and on macOS too after the merge into
+`master`. The scheme is described in
+[molcrafts-ci](https://github.com/MolCrafts/molcrafts-ci/blob/dev/docs/ci.md).
+
+A `v*` tag runs `release.yml`: the tests, the build and the upload to PyPI;
+`workflow_dispatch` is its dry run. Cloudflare Pages deploys the site. The
+`protect-master` ruleset on `master` requires a pull request and blocks force
+pushes and deletion.
 
 ## First-party providers
 

@@ -1,50 +1,40 @@
-name: Release
+name: release
+
+# A `v*` tag on MolCrafts/molmcp: build and check the sdist and wheel
+# (molcrafts-ci's python-release.yml: the tag is the package version, is on
+# master, and master tested that commit), publishes them to
+# PyPI.
+# A manual run builds and checks without publishing anything.
 
 on:
   push:
-    tags: ['v*']
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # A tag can point at any commit, including one that never reached master and
-  # never ran CI. Publishing is irreversible, so the gate runs against the
-  # tagged tree itself rather than trusting where the tag came from.
-  gate:
-    name: Lint + test the tagged commit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: '3.12'
-          enable-cache: true
-      - name: Install
-        run: uv sync --extra dev
-      - name: Lint
-        run: |
-          uv run ruff check src tests
-          uv run ruff format --check src tests
-      - name: Test
-        run: uv run pytest -v
-
-  publish:
-    name: Publish to PyPI
-    needs: gate
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/molcrafts-molmcp
+  build:
+    uses: MolCrafts/molcrafts-ci/.github/workflows/python-release.yml@v1
     permissions:
-      id-token: write
+      contents: read
+      actions: read
 
+  pypi:
+    needs: build
+    if: github.event_name == 'push' && github.repository_owner == 'MolCrafts'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # PyPI trusted publishing
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v8.0.2
         with:
-          python-version: '3.12'
-
-      - name: Build sdist + wheel
-        run: uv build
-
-      - name: Publish via Trusted Publisher
-        uses: pypa/gh-action-pypi-publish@release/v1
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
